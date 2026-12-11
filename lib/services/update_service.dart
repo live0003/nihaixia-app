@@ -36,7 +36,9 @@ class UpdateInfo {
 }
 
 class UpdateService {
-  static const _repoOwner = 'jangviktor-web';
+  // 本 fork 的更新源：改成自己的仓库，App 内「检查更新」才会去取**自己签名**的新包。
+  // 指向原作者仓库会拿到别人签名的 APK，安装时必然报签名不一致。
+  static const _repoOwner = 'live0003';
   static const _repoName = 'nihaixia-app';
   // 同一份代码在 Gitee 的镜像仓库：CI 发布时会同步 tag 并建同名发行版，
   // 作为国内可达的备用下载源（见 .github/scripts/gitee_release.py）。
