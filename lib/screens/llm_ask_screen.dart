@@ -45,6 +45,12 @@ class _Turn {
 
   _Turn(this.question);
 
+  /// 流式增量追加。必须让 linkedAnswer 缓存失效，否则界面永远停在第一帧。
+  void appendDelta(String delta) {
+    answer = (answer ?? '') + delta;
+    _linkedAnswer = null;
+  }
+
   bool get busy => answer == null && error == null;
 
   /// 从持久化记录恢复（医案按 seq 反查，查不到的静默跳过）。
@@ -226,7 +232,10 @@ class _LlmAskScreenState extends State<LlmAskScreen> {
                   .hits,
             ).withFacts(widget.seedHits)
           : await LlmService.prepare(widget.retrievalQuery ?? q);
-      final text = await LlmService.ask(
+      // 流式：首字到达就把气泡换成正文，剩下的边生成边追写。
+      var gotFirst = false;
+      var ticks = 0;
+      final text = await LlmService.askStream(
         q,
         LlmConfig.fromSettings(),
         retrieval: r,
@@ -236,6 +245,16 @@ class _LlmAskScreenState extends State<LlmAskScreen> {
         scene: widget.seedHits.isNotEmpty
             ? LlmScene.divination
             : LlmScene.medical,
+        onDelta: (d) {
+          if (!mounted) return;
+          setState(() => turn.appendDelta(d));
+          ticks++;
+          // 每 8 段跟一次滚动：每段都滚会在追字时抖屏。
+          if (!gotFirst || ticks % 8 == 0) {
+            gotFirst = true;
+            _scrollToBottom();
+          }
+        },
       );
       if (!mounted) return;
       setState(() {

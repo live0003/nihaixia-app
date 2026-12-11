@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 9（API 28）起默认禁止明文 HTTP。本项目要连的都在局域网里：
+    8081  自建 Web 版（serve_nx.py）
+    8788  本机 llama-server（OpenAI 兼容接口）
+  都是 http://192.168.31.x，没有证书也没必要上 HTTPS，所以这里放开明文。
+  只是本地自用，不涉及上架商店；若将来要上架，改成按域名放行即可。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

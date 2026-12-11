@@ -3,6 +3,11 @@ import 'dart:convert';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 
+// 流式读取分平台实现：Web 用 XHR 增量读（http 的 BrowserClient 会整包缓冲），
+// 原生端用 package:http 的流式响应。
+import 'llm_stream_io.dart' if (dart.library.html) 'llm_stream_web.dart'
+    as llm_stream;
+
 import '../data/acupoint_repository.dart';
 import '../data/chinese_convert.dart' show toSimplified;
 import '../data/classic_lecture_data.dart' show kJinguiLectures, kShangHanLectures;
@@ -137,15 +142,17 @@ class LlmService {
   static const String personaAsset = 'assets/llm/persona.md';
 
   /// 片段条数。原先 5 条 × 70 字摘要，一个病只能看到一两首方，模型便「只答第一个」。
-  static const int maxHits = 8;
+  /// 本地小模型调优：8 条 × 520 字太重，单次提示词 7800 token 要算 30 秒，
+  /// 收到 5 条 × 340 字后仍是「够答一首方、不跑题」的下限。
+  static const int maxHits = 5;
 
   /// 问答专用摘要窗口半径：列表展示仍是 ±32 字，问答要成段原文才能数得清方剂。
   static const int contextSnippetSpan = 200;
-  static const int maxSnippetChars = 520;
-  static const int maxContextChars = 3600;
+  static const int maxSnippetChars = 340;
+  static const int maxContextChars = 1800;
 
   /// 方剂清单 / 医案 / 统计等附加块的独立预算（不挤占讲义片段预算）。
-  static const int maxExtraChars = 2400;
+  static const int maxExtraChars = 900;
   static const int maxFormulaList = 12;
   static const int maxCases = 3;
 
@@ -724,6 +731,8 @@ ${scene == LlmScene.divination ? _divinationRules : _medicalRules}''';
 只依据下方【讲义片段】【古今·中西医病名对照】【命中片段中出现的方剂】【方剂库摘要】【倪师医案】【本地统计】作答。后五块也是应用从本地数据确定性抽取的事实，其中统计数字可直接引用并说明口径。
 以上都未涉及就明确说「讲义里没有涉及这个话题，我不能替倪师乱讲」，绝不编造、不引用外部知识、不虚构条文号或方剂。
 不要输出资产路径、行号或模块编号。不要写免责声明与安全话术——应用会在回答下方固定渲染免责框。
+
+【篇幅】本地模型出字约 8 字/秒，请控制在 250 字以内：先给结论，再列 3~5 条要点；能一句话说清就别铺开，不要复述片段原文，不要长篇表格。
 ''';
 
   /// 命理场景铁律：事实分两层（本地盘面 vs 讲义摘录），并约束表达尺度。
@@ -969,8 +978,9 @@ ${scene == LlmScene.divination ? _divinationRules : _medicalRules}''';
     LlmRetrieval? retrieval,
     List<({String question, String answer})> history = const [],
     LlmScene scene = LlmScene.medical,
-    // 推理型模型（reasoning）吐完思考再说答案，60s 常常不够，调用方可放宽。
-    Duration timeout = const Duration(seconds: 60),
+    // 本地小模型 8.5 tok/s，250 字回答约 30 秒；上限设 400 兜住跑偏的长篇。
+    Duration timeout = const Duration(seconds: 300),
+    int maxTokens = 400,
   }) async {
     final q = question.trim();
     if (q.isEmpty) throw const LlmException('请输入问题');
@@ -994,6 +1004,7 @@ ${scene == LlmScene.divination ? _divinationRules : _medicalRules}''';
         history: history,
       ),
       timeout: timeout,
+      maxTokens: maxTokens,
     );
     try {
       final content = decoded['choices'][0]['message']['content'];
@@ -1023,6 +1034,9 @@ ${scene == LlmScene.divination ? _divinationRules : _medicalRules}''';
       'model': config.model,
       'stream': false,
       'messages': messages,
+      // 本地 gemma 系模型是「先思考后回答」模板：不关思考会先把 token 全花在
+      // reasoning 上，到头来 content 还是空的。llama.cpp 对不支持的模板会忽略该字段。
+      'chat_template_kwargs': {'enable_thinking': false},
     };
     if (maxTokens != null) payload['max_tokens'] = maxTokens;
 
@@ -1058,6 +1072,90 @@ ${scene == LlmScene.divination ? _divinationRules : _medicalRules}''';
       rethrow;
     } catch (_) {
       throw const LlmException('无法解析模型返回内容');
+    }
+  }
+
+  /// 流式提问：每收到一段增量就回调 [onDelta]，最终返回完整回答。
+  ///
+  /// 与 [ask] 的差别只在传输方式。小模型出字约 8 字/秒，一次性等 50 秒的用户
+  /// 体感很差；流式后首字 2~3 秒就能看到，总时长不变但不必干等。
+  static Future<String> askStream(
+    String question,
+    LlmConfig config, {
+    LlmRetrieval? retrieval,
+    List<({String question, String answer})> history = const [],
+    LlmScene scene = LlmScene.medical,
+    Duration timeout = const Duration(seconds: 300),
+    int maxTokens = 400,
+    void Function(String delta)? onDelta,
+  }) async {
+    final q = question.trim();
+    if (q.isEmpty) throw const LlmException('请输入问题');
+
+    final r = retrieval ?? await prepare(q);
+    final text = await _postChatStream(
+      config,
+      buildMessages(
+        system: buildSystem(await loadPersona(), scene: scene),
+        currentContext: buildContext(
+          r.classics,
+          q,
+          formulas: r.formulas,
+          formulaBriefs: r.formulaBriefs,
+          cases: r.cases,
+          acupoints: r.acupoints,
+          diseaseBrief: r.diseaseBrief,
+          stats: r.stats,
+          seedFacts: r.seedFacts,
+        ),
+        history: history,
+      ),
+      timeout: timeout,
+      maxTokens: maxTokens,
+      onDelta: onDelta,
+    );
+    if (text.trim().isEmpty) throw const LlmException('模型返回了空内容');
+    return text.trim();
+  }
+
+  /// chat/completions 的流式 POST（stream=true + SSE）。
+  static Future<String> _postChatStream(
+    LlmConfig config,
+    List<Map<String, String>> messages, {
+    required Duration timeout,
+    int? maxTokens,
+    void Function(String delta)? onDelta,
+  }) async {
+    final base = normalizeBase(config.baseUrl);
+    if (base.isEmpty || config.apiKey.trim().isEmpty || config.model.isEmpty) {
+      throw const LlmException('请先在「设置 → AI 讲义问答」完成配置');
+    }
+    final payload = <String, dynamic>{
+      'model': config.model,
+      'stream': true,
+      'messages': messages,
+      'chat_template_kwargs': {'enable_thinking': false},
+    };
+    if (maxTokens != null) payload['max_tokens'] = maxTokens;
+
+    try {
+      return await llm_stream.streamChat(
+        uri: Uri.parse('$base/chat/completions'),
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Authorization': 'Bearer ${config.apiKey.trim()}',
+        },
+        body: jsonEncode(payload),
+        timeout: timeout,
+        onDelta: onDelta,
+      );
+    } on llm_stream.StreamHttpException catch (e) {
+      if (e.status == 0) {
+        throw const LlmException('请求失败或超时：请检查接口地址、网络与模型名');
+      }
+      throw LlmException(_statusMessage(e.status, body: e.body));
+    } on Exception {
+      throw const LlmException('请求失败或超时：请检查接口地址、网络与模型名');
     }
   }
 

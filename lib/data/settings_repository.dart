@@ -24,10 +24,25 @@ class SettingsRepository extends ChangeNotifier {
   bool _traditionalDisplayEnabled = false; // 阅读页繁体显示（OpenCC 简→繁；默认关）
 
   // ---- AI 讲义问答（可选联网功能，默认全关）----
-  bool _llmEnabled = false;
-  String _llmBaseUrl = '';
-  String _llmApiKey = '';
-  String _llmModel = '';
+  /// 本地构建专用默认值：把「问倪师AI」直接指向同机 8788 上的 llama-server。
+  ///
+  /// Web 版部署在同一台机器的 8081，用 Uri.base 取出当前页面的 host，
+  /// 这样换 IP / 换机器都不用改代码；原生端（APK / file://）拿不到 host，
+  /// 回落到下面这个局域网默认地址，装完就能直接问，不用先去设置里手填。
+  static const String _lanLlmBase = 'http://192.168.31.136:8788/v1';
+
+  static String get _defaultLlmBase {
+    final u = Uri.base;
+    if (u.scheme == 'http' || u.scheme == 'https') {
+      return '${u.scheme}://${u.host}:8788/v1';
+    }
+    return _lanLlmBase;
+  }
+
+  bool _llmEnabled = true;
+  late String _llmBaseUrl = _defaultLlmBase;
+  String _llmApiKey = 'local';
+  String _llmModel = 'gemma-e2b';
   List<String> _llmModels = []; // 上次从 /models 拉取到的可选模型（换端点即清空）
 
   // ---- 最近出生地点（真太阳时校正用，紫微/八字共用；null=未设置）----
